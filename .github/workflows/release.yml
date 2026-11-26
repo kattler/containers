@@ -1,0 +1,168 @@
+name: Release Containers
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'containers/*/Dockerfile'
+  workflow_dispatch:
+    inputs:
+      container:
+        description: 'Container to release'
+        required: true
+        type: choice
+        options:
+          - aws-emulator
+      force:
+        description: 'Overwrite a version that is already published'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-containers
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      has_releases: ${{ steps.detect.outputs.has_releases }}
+      releases: ${{ steps.detect.outputs.releases }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Detect releases
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SELECTED: ${{ inputs.container }}
+          FORCE: ${{ inputs.force }}
+        run: .github/scripts/detect-releases.sh
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.has_releases == 'true'
+    name: build (${{ matrix.container.name }}, ${{ matrix.platform.arch }})
+    runs-on: ${{ matrix.platform.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        container: ${{ fromJson(needs.detect.outputs.releases) }}
+        platform:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.container.context }}
+          platforms: linux/${{ matrix.platform.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ matrix.container.image }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+          sbom: false
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.container.name }}-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [detect, build]
+    if: needs.detect.outputs.has_releases == 'true'
+    name: merge (${{ matrix.container.name }})
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        container: ${{ fromJson(needs.detect.outputs.releases) }}
+    env:
+      IMAGE: ${{ matrix.container.image }}
+      VERSION: ${{ matrix.container.version }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v7
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-${{ matrix.container.name }}-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create manifest list
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          sources=()
+          for digest in *; do
+            sources+=("${IMAGE}@sha256:${digest}")
+          done
+          docker buildx imagetools create --tag "${IMAGE}:${VERSION}" "${sources[@]}"
+
+      - name: Verify both platforms
+        run: |
+          platforms=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}} {{end}}')
+          echo "${IMAGE}:${VERSION} platforms: ${platforms}"
+          for platform in linux/amd64 linux/arm64; do
+            [[ " ${platforms}" == *" ${platform} "* ]] || { echo "::error::${platform} missing from ${IMAGE}:${VERSION}"; exit 1; }
+          done
+          {
+            echo "## ${IMAGE##*/} ${VERSION}"
+            echo ""
+            echo "\`\`\`console"
+            echo "docker pull ${IMAGE}:${VERSION}"
+            echo "\`\`\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

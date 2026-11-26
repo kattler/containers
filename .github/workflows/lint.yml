@@ -1,0 +1,34 @@
+name: Lint Containers
+
+on:
+  pull_request:
+    paths:
+      - 'containers/**'
+      - '.github/workflows/lint.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'containers/**'
+      - '.github/workflows/lint.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Run hadolint
+        env:
+          HADOLINT_IMAGE: ghcr.io/hadolint/hadolint:v2.15.1
+        run: |
+          for dockerfile in containers/*/Dockerfile; do
+            echo "${dockerfile}"
+            docker run --rm -i "${HADOLINT_IMAGE}" < "${dockerfile}"
+          done
